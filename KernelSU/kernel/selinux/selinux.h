@@ -1,37 +1,62 @@
 #ifndef __KSU_H_SELINUX
 #define __KSU_H_SELINUX
 
-#include "linux/types.h"
-#include "linux/version.h"
-
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)) || defined(KSU_COMPAT_HAS_SELINUX_STATE)
 #define KSU_COMPAT_USE_SELINUX_STATE
 #endif
 
-void ksu_setup_selinux(const char *);
+#define KERNEL_SU_DOMAIN "ksu"
+#define KERNEL_SU_FILE "ksu_file"
 
-void ksu_setenforce(bool);
+#define KERNEL_SU_CONTEXT "u:r:" KERNEL_SU_DOMAIN ":s0"
+#define KSU_FILE_CONTEXT "u:object_r:" KERNEL_SU_FILE ":s0"
+#define ZYGOTE_CONTEXT "u:r:zygote:s0"
+#define INIT_CONTEXT "u:r:init:s0"
+#define ADBD_CONTEXT "u:r:adbd:s0"
 
-bool ksu_getenforce();
+void setup_selinux(const char *, struct cred *);
 
-bool ksu_is_ksu_domain();
+void setenforce(bool);
 
-bool ksu_is_zygote(void *cred);
+bool getenforce();
 
-void ksu_apply_kernelsu_rules();
+void cache_sid(void);
 
-#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
-bool susfs_is_sid_equal(void *sec, u32 sid2);
+bool is_task_ksu_domain(const struct cred* cred);
+
+bool is_ksu_domain();
+
+bool is_zygote(const struct cred* cred);
+
+bool is_init(const struct cred* cred);
+
+bool is_adbd(const struct cred *cred);
+
+void apply_kernelsu_rules();
+
+int handle_sepolicy(void __user *user_data, u64 data_len);
+
+void setup_ksu_cred();
+
+void escape_to_root_for_adb_root();
+
+extern u32 ksu_file_sid;
+
+#ifdef CONFIG_KSU_SUSFS
+extern u32 susfs_ksu_sid;
+extern u32 susfs_init_sid;
+extern u32 susfs_zygote_sid;
+extern u32 susfs_zygote_next_sid;
+extern u32 susfs_priv_app_sid;
+
+bool susfs_is_sid_equal(const struct cred *cred, u32 sid2);
 u32 susfs_get_sid_from_name(const char *secctx_name);
 u32 susfs_get_current_sid(void);
-void susfs_set_zygote_sid(void);
+void susfs_set_batch_sid(void);
 bool susfs_is_current_zygote_domain(void);
-void susfs_set_ksu_sid(void);
+bool susfs_is_current_zygote_next_domain(void);
 bool susfs_is_current_ksu_domain(void);
-void susfs_set_init_sid(void);
 bool susfs_is_current_init_domain(void);
-#endif
-
-u32 ksu_get_devpts_sid();
+#endif // CONFIG_KSU_SUSFS
 
 #endif

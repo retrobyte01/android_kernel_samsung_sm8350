@@ -1,58 +1,60 @@
-#include <linux/gfp.h>
-#include <linux/printk.h>
-#include <linux/slab.h>
-#include <linux/version.h>
-
-#include "sepolicy.h"
-#include "../klog.h" // IWYU pragma: keep
-#include "ss/symtab.h"
-#include "../kernel_compat.h" // Add check Huawei Device
-
 #define KSU_SUPPORT_ADD_TYPE
+
+#ifdef CONFIG_KSU_SUSFS
+extern int susfs_add_sus_avd_allowed_by_type(u32 s_type, u32 t_type, u32 c_type, u32 orig_avd_allowed);
+extern int susfs_add_sus_type(const char *secctx, u32 type_value);
+#endif // CONFIG_KSU_SUSFS
+
+/*
+ * Adapt to Huawei HISI kernel without affecting other kernels ,
+ * Huawei Hisi Kernel EBITMAP Enable or Disable Flag ,
+ * From ss/ebitmap.h
+ */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 9, 0) &&                           \
+		LINUX_VERSION_CODE < KERNEL_VERSION(4, 10, 0) ||               \
+	LINUX_VERSION_CODE >= KERNEL_VERSION(4, 14, 0) &&                      \
+		LINUX_VERSION_CODE < KERNEL_VERSION(4, 15, 0)
+#ifdef HISI_SELINUX_EBITMAP_RO
+#define CONFIG_IS_HW_HISI
+#endif
+#endif
 
 //////////////////////////////////////////////////////
 // Declaration
 //////////////////////////////////////////////////////
 
-static struct avtab_node *get_avtab_node(struct policydb *db,
-					 struct avtab_key *key,
-					 struct avtab_extended_perms *xperms);
+static struct avtab_node *get_avtab_node(struct policydb *db, struct avtab_key *key,
+                                         struct avtab_extended_perms *xperms);
 
-static bool add_rule(struct policydb *db, const char *s, const char *t,
-		     const char *c, const char *p, int effect, bool invert);
+static bool is_redundant_avtab_node(struct avtab_node *node);
 
-static void add_rule_raw(struct policydb *db, struct type_datum *src,
-			 struct type_datum *tgt, struct class_datum *cls,
-			 struct perm_datum *perm, int effect, bool invert);
+static bool remove_avtab_node(struct policydb *db, struct avtab_node *node);
 
-static void add_xperm_rule_raw(struct policydb *db, struct type_datum *src,
-			       struct type_datum *tgt, struct class_datum *cls,
-			       uint16_t low, uint16_t high, int effect,
-			       bool invert);
-static bool add_xperm_rule(struct policydb *db, const char *s, const char *t,
-			   const char *c, const char *range, int effect,
-			   bool invert);
+static bool add_rule(struct policydb *db, const char *s, const char *t, const char *c, const char *p, int effect,
+			bool invert);
 
-static bool add_type_rule(struct policydb *db, const char *s, const char *t,
-			  const char *c, const char *d, int effect);
+static bool add_rule_raw(struct policydb *db, struct type_datum *src, struct type_datum *tgt, struct class_datum *cls,
+				struct perm_datum *perm, int effect, bool invert);
 
-static bool add_filename_trans(struct policydb *db, const char *s,
-			       const char *t, const char *c, const char *d,
-			       const char *o);
+static void add_xperm_rule_raw(struct policydb *db, struct type_datum *src, struct type_datum *tgt,
+				struct class_datum *cls, uint16_t low, uint16_t high, int effect, bool invert);
+static bool add_xperm_rule(struct policydb *db, const char *s, const char *t, const char *c, const char *range,
+				int effect, bool invert);
 
-static bool add_genfscon(struct policydb *db, const char *fs_name,
-			 const char *path, const char *context);
+static bool add_type_rule(struct policydb *db, const char *s, const char *t, const char *c, const char *d, int effect);
+
+static bool add_filename_trans(struct policydb *db, const char *s, const char *t, const char *c, const char *d,
+				const char *o);
+
+static bool add_genfscon(struct policydb *db, const char *fs_name, const char *path, const char *context);
 
 static bool add_type(struct policydb *db, const char *type_name, bool attr);
 
-static bool set_type_state(struct policydb *db, const char *type_name,
-			   bool permissive);
+static bool set_type_state(struct policydb *db, const char *type_name, bool permissive);
 
-static void add_typeattribute_raw(struct policydb *db, struct type_datum *type,
-				  struct type_datum *attr);
+static void add_typeattribute_raw(struct policydb *db, struct type_datum *type, struct type_datum *attr);
 
-static bool add_typeattribute(struct policydb *db, const char *type,
-			      const char *attr);
+static bool add_typeattribute(struct policydb *db, const char *type, const char *attr);
 
 //////////////////////////////////////////////////////
 // Implementation
@@ -70,11 +72,9 @@ static bool add_typeattribute(struct policydb *db, const char *type,
 // htable is a struct instead of pointer above 5.8.0:
 // https://elixir.bootlin.com/linux/v5.8-rc1/source/security/selinux/ss/symtab.h
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 8, 0)
-#define ksu_hashtab_for_each(htab, cur)                                        \
-	ksu_hash_for_each(htab.htable, htab.size, cur)
+#define ksu_hashtab_for_each(htab, cur) ksu_hash_for_each(htab.htable, htab.size, cur)
 #else
-#define ksu_hashtab_for_each(htab, cur)                                        \
-	ksu_hash_for_each(htab->htable, htab->size, cur)
+#define ksu_hashtab_for_each(htab, cur) ksu_hash_for_each(htab->htable, htab->size, cur)
 #endif
 
 // symtab_search is introduced on 5.9.0:
@@ -84,8 +84,7 @@ static bool add_typeattribute(struct policydb *db, const char *type,
 #define symtab_insert(s, name, datum) hashtab_insert((s)->table, name, datum)
 #endif
 
-#define avtab_for_each(avtab, cur)                                             \
-	ksu_hash_for_each(avtab.htable, avtab.nslot, cur);
+#define avtab_for_each(avtab, cur) ksu_hash_for_each(avtab.htable, avtab.nslot, cur)
 
 static struct avtab_node *get_avtab_node(struct policydb *db,
 					 struct avtab_key *key,
@@ -126,14 +125,14 @@ static struct avtab_node *get_avtab_node(struct policydb *db,
 		}
 		/* this is used to get the node - insertion is actually unique */
 		node = avtab_insert_nonunique(&db->te_avtab, key, &avdatum);
+		if (!node)
+			return NULL;
 
+		// extra size: add_type() can grow policy without updating db->len
 		int grow_size = sizeof(struct avtab_key);
 		grow_size += sizeof(struct avtab_datum);
 		if (key->specified & AVTAB_XPERMS) {
-			grow_size += sizeof(u8);
-			grow_size += sizeof(u8);
-			grow_size += sizeof(u32) *
-				     ARRAY_SIZE(avdatum.u.xperms->perms.p);
+			grow_size += sizeof(avdatum.u.xperms->specified) + sizeof(avdatum.u.xperms->driver) + sizeof(avdatum.u.xperms->perms.p);
 		}
 		db->len += grow_size;
 	}
@@ -141,8 +140,100 @@ static struct avtab_node *get_avtab_node(struct policydb *db,
 	return node;
 }
 
-static bool add_rule(struct policydb *db, const char *s, const char *t,
-		     const char *c, const char *p, int effect, bool invert)
+static bool is_redundant_avtab_node(struct avtab_node *node)
+{
+	if (node->key.specified & AVTAB_XPERMS)
+		return node->datum.u.xperms == NULL;
+	if (!(node->key.specified & AVTAB_AV))
+		return false;
+	if (node->key.specified & AVTAB_AUDITDENY)
+		return node->datum.u.data == ~0U;
+	return node->datum.u.data == 0U;
+}
+
+// 4.1, https://github.com/torvalds/linux/commit/ba39db6e0519aa8362dbda6523ceb69349a18dc3
+// 5.1, https://github.com/torvalds/linux/commit/acdf52d97f824019888422842757013b37441dd1
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 1, 0) || LINUX_VERSION_CODE >= KERNEL_VERSION(5, 1, 0) || defined(KSU_TYPE_VAL_TO_STRUCT) || defined(KSU_TYPE_VAL_TO_STRUCT_ARRAY)
+static inline struct avtab_node *avtab_get_slot(struct avtab *ab, int i)
+{
+	// htable is **
+	// struct avtab_node **htable;
+	return ab->htable[i];
+}
+static inline void avtab_set_slot(struct avtab *ab, int i, struct avtab_node *node)
+{
+	ab->htable[i] = node;
+}
+#else
+static inline struct avtab_node *avtab_get_slot(struct avtab *ab, int i)
+{
+	// htable is **
+	// this can ret NULL!
+	struct avtab_node **p = flex_array_get(ab->htable, i);
+	if (!p)
+		return NULL;
+
+	return *p;
+}
+static inline void avtab_set_slot(struct avtab *ab, int i, struct avtab_node *node)
+{
+	flex_array_put_ptr(ab->htable, i, node, GFP_KERNEL | __GFP_ZERO);
+}
+#endif
+
+static bool remove_avtab_node(struct policydb *db, struct avtab_node *node)
+{
+	int i;
+	int ret;
+	// https://github.com/torvalds/linux/blob/v6.1/security/selinux/ss/avtab.c#L619
+	int shrink_size = sizeof(node->key.source_type) + sizeof(node->key.target_type) + sizeof(node->key.target_class) + sizeof(node->key.specified);
+	struct avtab removed = {};
+	struct avtab_node *n;
+	struct avtab_node *prev;
+
+	ret = avtab_alloc(&removed, 1);
+	if (ret < 0)
+		return false;
+
+	for (i = 0; i < db->te_avtab.nslot; i++) {
+		prev = NULL;
+		for (n = avtab_get_slot(&db->te_avtab, i); n; prev = n, n = n->next) {
+			if (n != node)
+				continue;
+
+			if (prev)
+				prev->next = n->next;
+			else
+				avtab_set_slot(&db->te_avtab, i, n->next);
+
+			if (db->te_avtab.nel > 0)
+				db->te_avtab.nel--;
+
+			if ((n->key.specified & AVTAB_XPERMS) && n->datum.u.xperms) {
+				shrink_size += sizeof(u8) + sizeof(u8) + sizeof(u32) * ARRAY_SIZE(n->datum.u.xperms->perms.p);
+			}
+			if (n->key.specified & AVTAB_XPERMS)
+				// specified and driver are u8, perms.p holds 8 u32s
+				shrink_size += sizeof(n->datum.u.xperms->specified) + sizeof(n->datum.u.xperms->driver) + sizeof(n->datum.u.xperms->perms.p);
+			else 
+				// data is u32
+				shrink_size += sizeof(n->datum.u.data);
+			n->next = NULL;
+			avtab_set_slot(&removed, 0, n);
+			removed.nel = 1;
+			avtab_destroy(&removed);
+			if (db->len >= shrink_size)
+				db->len -= shrink_size;
+			return true;
+		}
+	}
+
+	avtab_destroy(&removed);
+	return false;
+}
+
+static bool add_rule(struct policydb *db, const char *s, const char *t, const char *c, const char *p, int effect,
+		bool invert)
 {
 	struct type_datum *src = NULL, *tgt = NULL;
 	struct class_datum *cls = NULL;
@@ -188,31 +279,27 @@ static bool add_rule(struct policydb *db, const char *s, const char *t,
 			return false;
 		}
 	}
-	add_rule_raw(db, src, tgt, cls, perm, effect, invert);
-	return true;
+	return add_rule_raw(db, src, tgt, cls, perm, effect, invert);
 }
 
-static void add_rule_raw(struct policydb *db, struct type_datum *src,
-			 struct type_datum *tgt, struct class_datum *cls,
-			 struct perm_datum *perm, int effect, bool invert)
+static bool add_rule_raw(struct policydb *db, struct type_datum *src, struct type_datum *tgt, struct class_datum *cls,
+						 struct perm_datum *perm, int effect, bool invert)
 {
+	bool success = true;
+
 	if (src == NULL) {
 		struct hashtab_node *node;
 		if (strip_av(effect, invert)) {
 			ksu_hashtab_for_each(db->p_types.table, node)
 			{
-				add_rule_raw(db,
-					     (struct type_datum *)node->datum,
-					     tgt, cls, perm, effect, invert);
+				success &= add_rule_raw(db, (struct type_datum *)node->datum, tgt, cls, perm, effect, invert);
 			};
 		} else {
 			ksu_hashtab_for_each(db->p_types.table, node)
 			{
-				struct type_datum *type =
-					(struct type_datum *)(node->datum);
+				struct type_datum *type = (struct type_datum *)(node->datum);
 				if (type->attribute) {
-					add_rule_raw(db, type, tgt, cls, perm,
-						     effect, invert);
+					success &= add_rule_raw(db, type, tgt, cls, perm, effect, invert);
 				}
 			};
 		}
@@ -221,18 +308,14 @@ static void add_rule_raw(struct policydb *db, struct type_datum *src,
 		if (strip_av(effect, invert)) {
 			ksu_hashtab_for_each(db->p_types.table, node)
 			{
-				add_rule_raw(db, src,
-					     (struct type_datum *)node->datum,
-					     cls, perm, effect, invert);
+				success &= add_rule_raw(db, src, (struct type_datum *)node->datum, cls, perm, effect, invert);
 			};
 		} else {
 			ksu_hashtab_for_each(db->p_types.table, node)
 			{
-				struct type_datum *type =
-					(struct type_datum *)(node->datum);
+				struct type_datum *type = (struct type_datum *)(node->datum);
 				if (type->attribute) {
-					add_rule_raw(db, src, type, cls, perm,
-						     effect, invert);
+					success &= add_rule_raw(db, src, type, cls, perm, effect, invert);
 				}
 			};
 		}
@@ -240,22 +323,36 @@ static void add_rule_raw(struct policydb *db, struct type_datum *src,
 		struct hashtab_node *node;
 		ksu_hashtab_for_each(db->p_classes.table, node)
 		{
-			add_rule_raw(db, src, tgt,
-				     (struct class_datum *)node->datum, perm,
-				     effect, invert);
+			success &= add_rule_raw(db, src, tgt, (struct class_datum *)node->datum, perm, effect, invert);
 		}
 	} else {
 		struct avtab_key key;
+		struct avtab_node *node;
+
 		key.source_type = src->value;
 		key.target_type = tgt->value;
 		key.target_class = cls->value;
 		key.specified = effect;
 
-		struct avtab_node *node = get_avtab_node(db, &key, NULL);
+		if (invert && effect != AVTAB_AUDITDENY) {
+			node = avtab_search_node(&db->te_avtab, &key);
+			if (!node)
+				return true;
+		} else {
+			node = get_avtab_node(db, &key, NULL);
+			if (!node)
+				return false;
+		}
+
+#ifdef CONFIG_KSU_SUSFS
+		// track the allowed bits before inversion, SUSFS evades avc log
+		// spoofing based on this per type/class bitmap
+		susfs_add_sus_avd_allowed_by_type(src->value, tgt->value, cls->value, node->datum.u.data);
+#endif // CONFIG_KSU_SUSFS
+
 		if (invert) {
 			if (perm)
-				node->datum.u.data &=
-					~(1U << (perm->value - 1));
+				node->datum.u.data &= ~(1U << (perm->value - 1));
 			else
 				node->datum.u.data = 0U;
 		} else {
@@ -264,7 +361,11 @@ static void add_rule_raw(struct policydb *db, struct type_datum *src,
 			else
 				node->datum.u.data = ~0U;
 		}
+		if (is_redundant_avtab_node(node))
+			return remove_avtab_node(db, node);
 	}
+
+	return success;
 }
 
 #define ioctl_driver(x) (x >> 8 & 0xFF)
@@ -274,40 +375,32 @@ static void add_rule_raw(struct policydb *db, struct type_datum *src,
 #define xperm_set(x, p) (p[x >> 5] |= (1 << (x & 0x1f)))
 #define xperm_clear(x, p) (p[x >> 5] &= ~(1 << (x & 0x1f)))
 
-static void add_xperm_rule_raw(struct policydb *db, struct type_datum *src,
-			       struct type_datum *tgt, struct class_datum *cls,
-			       uint16_t low, uint16_t high, int effect,
-			       bool invert)
+static void add_xperm_rule_raw(struct policydb *db, struct type_datum *src, struct type_datum *tgt,
+				struct class_datum *cls, uint16_t low, uint16_t high, int effect, bool invert)
 {
 	if (src == NULL) {
 		struct hashtab_node *node;
 		ksu_hashtab_for_each(db->p_types.table, node)
 		{
-			struct type_datum *type =
-				(struct type_datum *)(node->datum);
+			struct type_datum *type = (struct type_datum *)(node->datum);
 			if (type->attribute) {
-				add_xperm_rule_raw(db, type, tgt, cls, low,
-						   high, effect, invert);
+				add_xperm_rule_raw(db, type, tgt, cls, low, high, effect, invert);
 			}
 		};
 	} else if (tgt == NULL) {
 		struct hashtab_node *node;
 		ksu_hashtab_for_each(db->p_types.table, node)
 		{
-			struct type_datum *type =
-				(struct type_datum *)(node->datum);
+			struct type_datum *type = (struct type_datum *)(node->datum);
 			if (type->attribute) {
-				add_xperm_rule_raw(db, src, type, cls, low,
-						   high, effect, invert);
+				add_xperm_rule_raw(db, src, type, cls, low, high, effect, invert);
 			}
 		};
 	} else if (cls == NULL) {
 		struct hashtab_node *node;
 		ksu_hashtab_for_each(db->p_classes.table, node)
 		{
-			add_xperm_rule_raw(db, src, tgt,
-					   (struct class_datum *)(node->datum),
-					   low, high, effect, invert);
+			add_xperm_rule_raw(db, src, tgt, (struct class_datum *)(node->datum), low, high, effect, invert);
 		};
 	} else {
 		struct avtab_key key;
@@ -330,8 +423,7 @@ static void add_xperm_rule_raw(struct policydb *db, struct type_datum *src,
 		}
 		int i;
 		if (xperms.specified == AVTAB_XPERMS_IOCTLDRIVER) {
-			for (i = ioctl_driver(low); i <= ioctl_driver(high);
-			     ++i) {
+			for (i = ioctl_driver(low); i <= ioctl_driver(high); ++i) {
 				if (invert)
 					xperm_clear(i, xperms.perms.p);
 				else
@@ -353,22 +445,15 @@ static void add_xperm_rule_raw(struct policydb *db, struct type_datum *src,
 		}
 		datum = &node->datum;
 
-		if (datum->u.xperms == NULL) {
-			datum->u.xperms =
-				(struct avtab_extended_perms *)(kmalloc(
-					sizeof(xperms), GFP_KERNEL));
-			if (!datum->u.xperms) {
-				pr_err("alloc xperms failed\n");
-				return;
-			}
-			memcpy(datum->u.xperms, &xperms, sizeof(xperms));
-		}
+		// Allow updating permission bits of existing xperms
+		for (i = 0; i < ARRAY_SIZE(xperms.perms.p); i++)
+			datum->u.xperms->perms.p[i] |= xperms.perms.p[i];
+
 	}
 }
 
-static bool add_xperm_rule(struct policydb *db, const char *s, const char *t,
-			   const char *c, const char *range, int effect,
-			   bool invert)
+static bool add_xperm_rule(struct policydb *db, const char *s, const char *t, const char *c, const char *range,
+			int effect, bool invert)
 {
 	struct type_datum *src = NULL, *tgt = NULL;
 	struct class_datum *cls = NULL;
@@ -415,8 +500,7 @@ static bool add_xperm_rule(struct policydb *db, const char *s, const char *t,
 	return true;
 }
 
-static bool add_type_rule(struct policydb *db, const char *s, const char *t,
-			  const char *c, const char *d, int effect)
+static bool add_type_rule(struct policydb *db, const char *s, const char *t, const char *c, const char *d, int effect)
 {
 	struct type_datum *src, *tgt, *def;
 	struct class_datum *cls;
@@ -449,6 +533,8 @@ static bool add_type_rule(struct policydb *db, const char *s, const char *t,
 	key.specified = effect;
 
 	struct avtab_node *node = get_avtab_node(db, &key, NULL);
+	if (!node)
+		return false;
 	node->datum.u.data = def->value;
 
 	return true;
@@ -496,12 +582,11 @@ static const struct hashtab_key_params filenametr_key_params = {
 };
 #endif
 
-static bool add_filename_trans(struct policydb *db, const char *s,
-			       const char *t, const char *c, const char *d,
-			       const char *o)
+static bool add_filename_trans(struct policydb *db, const char *s, const char *t, const char *c, const char *d, const char *o)
 {
 	struct type_datum *src, *tgt, *def;
 	struct class_datum *cls;
+	int rc;
 
 	src = symtab_search(&db->p_types, s);
 	if (src == NULL) {
@@ -525,6 +610,7 @@ static bool add_filename_trans(struct policydb *db, const char *s,
 	}
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 7, 0)
+	struct filename_trans_key *new_key = NULL;
 	struct filename_trans_key key;
 	key.ttype = tgt->value;
 	key.tclass = cls->value;
@@ -533,11 +619,9 @@ static bool add_filename_trans(struct policydb *db, const char *s,
 	struct filename_trans_datum *last = NULL;
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 9, 0)
-	struct filename_trans_datum *trans =
-		policydb_filenametr_search(db, &key);
+	struct filename_trans_datum *trans = policydb_filenametr_search(db, &key);
 #else
-	struct filename_trans_datum *trans =
-		hashtab_search(&db->filename_trans, &key);
+	struct filename_trans_datum *trans = hashtab_search(&db->filename_trans, &key);
 #endif
 	while (trans) {
 		if (ebitmap_get_bit(&trans->stypes, src->value - 1)) {
@@ -552,79 +636,108 @@ static bool add_filename_trans(struct policydb *db, const char *s,
 	}
 
 	if (trans == NULL) {
-		trans = (struct filename_trans_datum *)kcalloc(sizeof(*trans),
-							       1, GFP_ATOMIC);
-		struct filename_trans_key *new_key =
-			(struct filename_trans_key *)kmalloc(sizeof(*new_key),
-							     GFP_ATOMIC);
+		trans = (struct filename_trans_datum *)kcalloc(1, sizeof(*trans), GFP_KERNEL);
+		if (!trans) {
+			pr_err("add_filename_trans: alloc filename_trans_datum failed\n");
+			goto out;
+		}
+		new_key = (struct filename_trans_key *)kzalloc(sizeof(*new_key), GFP_KERNEL);
+		if (!new_key) {
+			pr_err("add_filename_trans: alloc filename_trans_key failed\n");
+			goto free_trans;
+		}
 		*new_key = key;
-		new_key->name = kstrdup(key.name, GFP_ATOMIC);
+		new_key->name = kstrdup(key.name, GFP_KERNEL);
+		if (!new_key->name) {
+			pr_err("add_filename_trans: kstrdup name failed\n");
+			goto free_key;
+		}
 		trans->next = last;
 		trans->otype = def->value;
-		hashtab_insert(&db->filename_trans, new_key, trans,
-			       filenametr_key_params);
+		rc = hashtab_insert(&db->filename_trans, new_key, trans, filenametr_key_params);
+		if (rc) {
+			pr_err("add_filename_trans: hashtab_insert failed: %d\n", rc);
+			goto free_name;
+		}
 	}
 
 	db->compat_filename_trans_count++;
 	return ebitmap_set_bit(&trans->stypes, src->value - 1, 1) == 0;
 #else // < 5.7.0, has no filename_trans_key, but struct filename_trans
 
+	struct filename_trans *new_key = NULL;
 	struct filename_trans key;
 	key.ttype = tgt->value;
 	key.tclass = cls->value;
 	key.name = (char *)o;
 
-	struct filename_trans_datum *trans =
-		hashtab_search(db->filename_trans, &key);
-
+	struct filename_trans_datum *trans = hashtab_search(db->filename_trans, &key);
 	if (trans == NULL) {
-		trans = (struct filename_trans_datum *)kcalloc(sizeof(*trans),
-							       1, GFP_ATOMIC);
+		trans = (struct filename_trans_datum *)kcalloc(sizeof(*trans), 1, GFP_KERNEL);
 		if (!trans) {
 			pr_err("add_filename_trans: Failed to alloc datum\n");
-			return false;
+			goto out;
 		}
-		struct filename_trans *new_key =
-			(struct filename_trans *)kmalloc(sizeof(*new_key),
-							 GFP_ATOMIC);
+		new_key = (struct filename_trans *)kzalloc(sizeof(*new_key), GFP_KERNEL);
 		if (!new_key) {
 			pr_err("add_filename_trans: Failed to alloc new_key\n");
-			return false;
+			goto free_trans;
 		}
 		*new_key = key;
-		new_key->name = kstrdup(key.name, GFP_ATOMIC);
+		new_key->name = kstrdup(key.name, GFP_KERNEL);
+		if (!new_key->name) {
+			pr_err("add_filename_trans: kstrdup name failed\n");
+			goto free_key;
+		}
 		trans->otype = def->value;
-		hashtab_insert(db->filename_trans, new_key, trans);
+		rc = hashtab_insert(db->filename_trans, new_key, trans);
+		if (rc) {
+			pr_err("add_filename_trans: hashtab_insert failed: %d\n", rc);
+			goto free_name;
+		}
 	}
 
-	return ebitmap_set_bit(&db->filename_trans_ttypes, src->value - 1, 1) ==
-	       0;
+	return ebitmap_set_bit(&db->filename_trans_ttypes, src->value - 1, 1) == 0;
 #endif
+
+free_name:
+	kfree(new_key->name);
+free_key:
+	kfree(new_key);
+free_trans:
+	kfree(trans);
+out:
+	return false;
 }
 
-static bool add_genfscon(struct policydb *db, const char *fs_name,
-			 const char *path, const char *context)
+static bool add_genfscon(struct policydb *db, const char *fs_name, const char *path, const char *context)
 {
 	return false;
 }
 
-static void *ksu_realloc(void *old, size_t new_size, size_t old_size)
+// https://github.com/torvalds/linux/commit/590b9d576caec6b4c46bba49ed36223a399c3fc5#diff-cc9aa90e094e6e0f47bd7300db4f33cf4366b98b55d8753744f31eb69c691016R844-R845
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
+#define ksu_kvrealloc(p, new_size, _old_size) kvrealloc(p, new_size, GFP_KERNEL)
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 4, 0) || defined(KSU_TYPE_VAL_TO_STRUCT) || defined(KSU_TYPE_VAL_TO_STRUCT_ARRAY)
+// https://cs.android.com/android/_/android/kernel/common/+/f5f3e54f811679761c33526e695bd296190faade
+// Some 5.10 kernel don't have this backport, so copy one.
+static void *ksu_kvrealloc_compat(const void *p, size_t oldsize, size_t newsize, gfp_t flags)
 {
-	// we can't use krealloc, because it may be read-only
-	void *new = kzalloc(new_size, GFP_ATOMIC);
-	if (!new) {
-		return NULL;
-	}
-	if (old_size) {
-		memcpy(new, old, old_size);
-	}
-	// we can't use kfree, because it may be read-only
-	// there maybe some leaks, maybe we can check ptr_write, but it's not a big deal
-	// kfree(old);
-	return new;
-}
+	void *newp;
 
-static bool add_type(struct policydb *db, const char *type_name, bool attr)
+	if (oldsize >= newsize)
+		return (void *)p;
+	newp = kvmalloc(newsize, flags);
+	if (!newp)
+		return NULL;
+	memcpy(newp, p, oldsize);
+	kvfree(p);
+	return newp;
+}
+#define ksu_kvrealloc(p, new_size, old_size) ksu_kvrealloc_compat(p, old_size, new_size, GFP_KERNEL)
+#endif
+
+static bool __add_type(struct policydb *db, const char *type_name, bool attr)
 {
 #ifdef KSU_SUPPORT_ADD_TYPE
 	struct type_datum *type = symtab_search(&db->p_types, type_name);
@@ -635,7 +748,7 @@ static bool add_type(struct policydb *db, const char *type_name, bool attr)
 
 	u32 value = ++db->p_types.nprim;
 	type = (struct type_datum *)kzalloc(sizeof(struct type_datum),
-					    GFP_ATOMIC);
+					    GFP_KERNEL);
 	if (!type) {
 		pr_err("add_type: alloc type_datum failed.\n");
 		return false;
@@ -645,7 +758,7 @@ static bool add_type(struct policydb *db, const char *type_name, bool attr)
 	type->value = value;
 	type->attribute = attr;
 
-	char *key = kstrdup(type_name, GFP_ATOMIC);
+	char *key = kstrdup(type_name, GFP_KERNEL);
 	if (!key) {
 		pr_err("add_type: alloc key failed.\n");
 		return false;
@@ -656,9 +769,9 @@ static bool add_type(struct policydb *db, const char *type_name, bool attr)
 		return false;
 	}
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 1, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 4, 0) || defined(KSU_TYPE_VAL_TO_STRUCT)
 	struct ebitmap *new_type_attr_map_array =
-		ksu_realloc(db->type_attr_map_array,
+		ksu_kvrealloc(db->type_attr_map_array,
 			    value * sizeof(struct ebitmap),
 			    (value - 1) * sizeof(struct ebitmap));
 
@@ -668,7 +781,7 @@ static bool add_type(struct policydb *db, const char *type_name, bool attr)
 	}
 
 	struct type_datum **new_type_val_to_struct =
-		ksu_realloc(db->type_val_to_struct,
+		ksu_kvrealloc(db->type_val_to_struct,
 			    sizeof(*db->type_val_to_struct) * value,
 			    sizeof(*db->type_val_to_struct) * (value - 1));
 
@@ -678,7 +791,7 @@ static bool add_type(struct policydb *db, const char *type_name, bool attr)
 	}
 
 	char **new_val_to_name_types =
-		ksu_realloc(db->sym_val_to_name[SYM_TYPES],
+		ksu_kvrealloc(db->sym_val_to_name[SYM_TYPES],
 			    sizeof(char *) * value,
 			    sizeof(char *) * (value - 1));
 	if (!new_val_to_name_types) {
@@ -703,6 +816,55 @@ static bool add_type(struct policydb *db, const char *type_name, bool attr)
 	}
 
 	return true;
+
+#elif defined(KSU_TYPE_VAL_TO_STRUCT_ARRAY)
+	struct ebitmap *new_type_attr_map_array =
+		ksu_kvrealloc(db->type_attr_map_array,
+			    value * sizeof(struct ebitmap),
+			    (value - 1) * sizeof(struct ebitmap));
+
+	if (!new_type_attr_map_array) {
+		pr_err("add_type: alloc type_attr_map_array failed\n");
+		return false;
+	}
+
+	struct type_datum **new_type_val_to_struct =
+		ksu_kvrealloc(db->type_val_to_struct_array,
+			    sizeof(*db->type_val_to_struct_array) * value,
+			    sizeof(*db->type_val_to_struct_array) * (value - 1));
+
+	if (!new_type_val_to_struct) {
+		pr_err("add_type: alloc type_val_to_struct failed\n");
+		return false;
+	}
+
+	char **new_val_to_name_types =
+		ksu_kvrealloc(db->sym_val_to_name[SYM_TYPES],
+			    sizeof(char *) * value,
+			    sizeof(char *) * (value - 1));
+	if (!new_val_to_name_types) {
+		pr_err("add_type: alloc val_to_name failed\n");
+		return false;
+	}
+
+	db->type_attr_map_array = new_type_attr_map_array;
+	ebitmap_init(&db->type_attr_map_array[value - 1]);
+	ebitmap_set_bit(&db->type_attr_map_array[value - 1], value - 1, 1);
+
+	db->type_val_to_struct_array = new_type_val_to_struct;
+	db->type_val_to_struct_array[value - 1] = type;
+
+	db->sym_val_to_name[SYM_TYPES] = new_val_to_name_types;
+	db->sym_val_to_name[SYM_TYPES][value - 1] = key;
+
+	int i;
+	for (i = 0; i < db->p_roles.nprim; ++i) {
+		ebitmap_set_bit(&db->role_val_to_struct[i]->types, value - 1,
+				1);
+	}
+
+	return true;
+
 #elif defined(CONFIG_IS_HW_HISI)
 	/*
    * Huawei use type_attr_map and type_val_to_struct.
@@ -710,12 +872,12 @@ static bool add_type(struct policydb *db, const char *type_name, bool attr)
    */
 	size_t new_size = sizeof(struct ebitmap) * db->p_types.nprim;
 	struct ebitmap *new_type_attr_map =
-		(krealloc(db->type_attr_map, new_size, GFP_ATOMIC));
+		(krealloc(db->type_attr_map, new_size, GFP_KERNEL));
 
 	struct type_datum **new_type_val_to_struct =
 		krealloc(db->type_val_to_struct,
 			 sizeof(*db->type_val_to_struct) * db->p_types.nprim,
-			 GFP_ATOMIC);
+			 GFP_KERNEL);
 
 	if (!new_type_attr_map) {
 		pr_err("add_type: alloc type_attr_map failed\n");
@@ -757,15 +919,15 @@ static bool add_type(struct policydb *db, const char *type_name, bool attr)
 	// flex_array is not extensible, we need to create a new bigger one instead
 	struct flex_array *new_type_attr_map_array =
 		flex_array_alloc(sizeof(struct ebitmap), db->p_types.nprim,
-				 GFP_ATOMIC | __GFP_ZERO);
+				 GFP_KERNEL | __GFP_ZERO);
 
 	struct flex_array *new_type_val_to_struct =
 		flex_array_alloc(sizeof(struct type_datum *), db->p_types.nprim,
-				 GFP_ATOMIC | __GFP_ZERO);
+				 GFP_KERNEL | __GFP_ZERO);
 
 	struct flex_array *new_val_to_name_types =
 		flex_array_alloc(sizeof(char *), db->symtab[SYM_TYPES].nprim,
-				 GFP_ATOMIC | __GFP_ZERO);
+				 GFP_KERNEL | __GFP_ZERO);
 
 	if (!new_type_attr_map_array) {
 		pr_err("add_type: alloc type_attr_map_array failed\n");
@@ -784,20 +946,20 @@ static bool add_type(struct policydb *db, const char *type_name, bool attr)
 
 	// preallocate so we don't have to worry about the put ever failing
 	if (flex_array_prealloc(new_type_attr_map_array, 0, db->p_types.nprim,
-				GFP_ATOMIC | __GFP_ZERO)) {
+				GFP_KERNEL | __GFP_ZERO)) {
 		pr_err("add_type: prealloc type_attr_map_array failed\n");
 		return false;
 	}
 
 	if (flex_array_prealloc(new_type_val_to_struct, 0, db->p_types.nprim,
-				GFP_ATOMIC | __GFP_ZERO)) {
+				GFP_KERNEL | __GFP_ZERO)) {
 		pr_err("add_type: prealloc type_val_to_struct_array failed\n");
 		return false;
 	}
 
 	if (flex_array_prealloc(new_val_to_name_types, 0,
 				db->symtab[SYM_TYPES].nprim,
-				GFP_ATOMIC | __GFP_ZERO)) {
+				GFP_KERNEL | __GFP_ZERO)) {
 		pr_err("add_type: prealloc val_to_name_types failed\n");
 		return false;
 	}
@@ -809,14 +971,14 @@ static bool add_type(struct policydb *db, const char *type_name, bool attr)
 		old_elem = flex_array_get(db->type_attr_map_array, j);
 		if (old_elem)
 			flex_array_put(new_type_attr_map_array, j, old_elem,
-				       GFP_ATOMIC | __GFP_ZERO);
+				       GFP_KERNEL | __GFP_ZERO);
 	}
 
 	for (j = 0; j < db->type_val_to_struct_array->total_nr_elements; j++) {
 		old_elem = flex_array_get_ptr(db->type_val_to_struct_array, j);
 		if (old_elem)
 			flex_array_put_ptr(new_type_val_to_struct, j, old_elem,
-					   GFP_ATOMIC | __GFP_ZERO);
+					   GFP_KERNEL | __GFP_ZERO);
 	}
 
 	for (j = 0; j < db->symtab[SYM_TYPES].nprim; j++) {
@@ -824,7 +986,7 @@ static bool add_type(struct policydb *db, const char *type_name, bool attr)
 			flex_array_get_ptr(db->sym_val_to_name[SYM_TYPES], j);
 		if (old_elem)
 			flex_array_put_ptr(new_val_to_name_types, j, old_elem,
-					   GFP_ATOMIC | __GFP_ZERO);
+					   GFP_KERNEL | __GFP_ZERO);
 	}
 
 	// store the pointer of old flex arrays first, when assigning new ones we
@@ -847,7 +1009,7 @@ static bool add_type(struct policydb *db, const char *type_name, bool attr)
 		flex_array_free(old_fa);
 	}
 	flex_array_put_ptr(db->type_val_to_struct_array, value - 1, type,
-			   GFP_ATOMIC | __GFP_ZERO);
+			   GFP_KERNEL | __GFP_ZERO);
 
 	old_fa = db->sym_val_to_name[SYM_TYPES];
 	db->sym_val_to_name[SYM_TYPES] = new_val_to_name_types;
@@ -855,7 +1017,7 @@ static bool add_type(struct policydb *db, const char *type_name, bool attr)
 		flex_array_free(old_fa);
 	}
 	flex_array_put_ptr(db->sym_val_to_name[SYM_TYPES], value - 1, key,
-			   GFP_ATOMIC | __GFP_ZERO);
+			   GFP_KERNEL | __GFP_ZERO);
 
 	int i;
 	for (i = 0; i < db->p_roles.nprim; ++i) {
@@ -868,6 +1030,23 @@ static bool add_type(struct policydb *db, const char *type_name, bool attr)
 #else
 	return false;
 #endif
+}
+
+static bool add_type(struct policydb *db, const char *type_name, bool attr)
+{
+	bool ret = __add_type(db, type_name, attr);
+
+#ifdef CONFIG_KSU_SUSFS
+	if (ret) {
+		// let SUSFS track the new type so sus_avd/type based hiding keeps working
+		struct type_datum *type = symtab_search(&db->p_types, type_name);
+
+		if (type)
+			susfs_add_sus_type(type_name, type->value);
+	}
+#endif // CONFIG_KSU_SUSFS
+
+	return ret;
 }
 
 static bool set_type_state(struct policydb *db, const char *type_name,
@@ -902,7 +1081,7 @@ static bool set_type_state(struct policydb *db, const char *type_name,
 static void add_typeattribute_raw(struct policydb *db, struct type_datum *type,
 				  struct type_datum *attr)
 {
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 1, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 1, 0) || defined(KSU_TYPE_VAL_TO_STRUCT) || defined(KSU_TYPE_VAL_TO_STRUCT_ARRAY)
 	struct ebitmap *sattr = &db->type_attr_map_array[type->value - 1];
 #elif defined(CONFIG_IS_HW_HISI)
 	/*
@@ -1068,3 +1247,102 @@ bool ksu_genfscon(struct policydb *db, const char *fs_name, const char *path,
 {
 	return add_genfscon(db, fs_name, path, ctx);
 }
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
+#include "ss/avtab.h"
+#include "ss/constraint.h"
+#include "ss/ebitmap.h"
+#include "ss/hashtab.h"
+#include "ss/policydb.h"
+#include "ss/services.h"
+
+void ksu_destroy_sepolicy(struct selinux_policy *pol)
+{
+	policydb_destroy(&pol->policydb);
+	kfree(pol);
+}
+
+struct selinux_policy *ksu_dup_sepolicy(struct selinux_policy *old_pol)
+{
+	int ret;
+	size_t len;
+	struct selinux_policy *new_pol;
+	void *data;
+	struct policy_file fp;
+
+	// Some device policy db seems not marking type itself in type_attr_map_array
+	// policydb_read() adds each type to its own attribute map, so old_pol->policydb.len may be smaller
+	// preserve one ebitmap entry for this condition to avoid trigger -EINVAL
+	len = old_pol->policydb.len + (size_t)old_pol->policydb.p_types.nprim * (sizeof(u32) + sizeof(u64));
+
+	data = vmalloc(len);
+	if (!data) {
+		pr_err("alloc policy buffer len %zu\n", len);
+		ret = -ENOMEM;
+		goto out_free_data;
+	}
+
+	fp.data = data;
+	fp.len = len;
+
+	ret = policydb_write(&old_pol->policydb, &fp);
+	if (ret) {
+		pr_err("sepolicy: policydb_write: %d\n", ret);
+		goto out_free_data;
+	}
+	len -= fp.len;
+	// https://android.googlesource.com/kernel/common/+/35a7845718734ae638b85b420534cb859498dab6%5E%21
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 18, 0)
+	// https://android-review.googlesource.com/c/kernel/common/+/3009995/11/security/selinux/ss/policydb.c
+	// fixup config
+	// 4*2+8+4
+	static const size_t kConfigOff = 20;
+	if (len >= kConfigOff + sizeof(u32)) {
+		u32 *config_ptr = (u32 *)((unsigned long)data + kConfigOff);
+		pr_info("old config: %u\n", *config_ptr);
+	#ifdef POLICYDB_CONFIG_ANDROID_NETLINK_ROUTE
+		if (old_pol->policydb.android_netlink_route) {
+			pr_info("adding POLICYDB_CONFIG_ANDROID_NETLINK_ROUTE\n");
+			*config_ptr |= POLICYDB_CONFIG_ANDROID_NETLINK_ROUTE;
+		}
+	#endif
+	#ifdef POLICYDB_CONFIG_ANDROID_NETLINK_GETNEIGH
+		if (old_pol->policydb.android_netlink_getneigh) {
+			pr_info("adding POLICYDB_CONFIG_ANDROID_NETLINK_GETNEIGH\n");
+			*config_ptr |= POLICYDB_CONFIG_ANDROID_NETLINK_GETNEIGH;
+		}
+	#endif
+		pr_info("new config: %u\n", *config_ptr);
+	}
+#endif
+	new_pol = kmemdup(old_pol, sizeof(*old_pol), GFP_KERNEL);
+	if (!new_pol) {
+		ret = -ENOMEM;
+		pr_err("sepolicy: dup old pol\n");
+		goto out_free_data;
+	}
+	memset(&new_pol->policydb, 0, sizeof(new_pol->policydb));
+
+	// rewind fp
+	fp.data = data;
+	fp.len = len;
+
+	ret = policydb_read(&new_pol->policydb, &fp);
+	if (ret) {
+		pr_err("sepolicy: policydb_read: %d\n", ret);
+		goto out_free_policydb;
+	}
+	new_pol->policydb.len = len;
+	kvfree(data);
+
+	return new_pol;
+
+out_free_policydb:
+	kfree(new_pol);
+
+out_free_data:
+	kvfree(data);
+
+	return ERR_PTR(ret);
+}
+#endif
